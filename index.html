@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>CAVE DRONE SIMULATION</title>
+<style>
+  :root{--bg:#05060a;--accent:#0ea5e9}
+  html,body{height:100%;margin:0;background:var(--bg);color:#dbeefc;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif}
+  .wrap{padding:18px;display:flex;flex-direction:column;gap:12px;align-items:center}
+  h1{margin:0;font-size:18px;color:#9fe8ff}
+  #mainRow{display:flex;gap:16px;align-items:flex-start}
+  canvas{background:#000;border:1px solid #111;image-rendering:pixelated}
+  .controls{display:flex;flex-direction:column;gap:10px;align-items:center}
+  .dpad{display:grid;grid-template-columns:56px 56px 56px;grid-template-rows:56px 56px 56px;gap:6px}
+  .dpad button{width:56px;height:56px;border-radius:8px;border:0;background:#1b2733;color:#fff;font-weight:600;cursor:pointer}
+  .irRow{display:flex;gap:8px}
+  .irRow button{padding:8px 12px;border-radius:8px;border:0;background:var(--accent);color:#001;cursor:pointer;font-weight:700}
+  #timer{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, "Roboto Mono","Noto Mono",monospace;color:#9fe8ff}
+  #irTerminal{width:420px;height:480px;background:#000;color:#00ff00;border:2px solid #003300;padding:10px;border-radius:6px;box-shadow:0 0 18px rgba(0,255,0,0.06);overflow:auto;white-space:pre-wrap;font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, "Roboto Mono","Noto Mono",monospace}
+  .small{font-size:12px;color:#9fb9c9}
+  /* modal */
+  .modal-overlay{position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;z-index:1000}
+  .modal{background:#071019;padding:18px;border-radius:8px;color:#cfeeff;border:1px solid #154;min-width:300px}
+  .modal button{margin-top:12px;padding:8px 12px;border-radius:6px;border:0;background:#2563eb;color:#fff;cursor:pointer}
+  @media(max-width:980px){ #mainRow{flex-direction:column;align-items:center} #irTerminal{width:92vw;height:36vh} }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>CAVE DRONE SIMULATION</h1>
+
+    <div id="mainRow">
+      <canvas id="c" width="800" height="800" aria-label="洞窟盤面"></canvas>
+
+      <div class="controls" aria-hidden="false">
+        <div style="display:flex;flex-direction:column;align-items:center;gap:8px">
+          <div class="small">移動：矢印 / WASD</div>
+          <div class="dpad" role="group" aria-label="移動ボタン">
+            <div></div><button id="upBtn">▲</button><div></div>
+            <button id="leftBtn">◀</button><button id="downBtn">▼</button><button id="rightBtn">▶</button>
+            <div></div><button id="resetDrone" title="Rでスタートに戻る" style="background:#ef4444">R</button><div></div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:6px;align-items:center;margin-top:8px">
+          <div class="small">赤外線（IR）上限: 1000 回</div>
+          <div class="irRow" role="group" aria-label="IRボタン">
+            <button id="irUp">IR ▲</button>
+            <button id="irLeft">IR ◀</button>
+            <button id="irDown">IR ▼</button>
+            <button id="irRight">IR ▶</button>
+          </div>
+        </div>
+
+        <div style="margin-top:10px;text-align:center">
+          <div id="timer">経過: 00:00</div>
+          <div class="small" style="margin-top:6px">※初回の移動またはIRでタイマーが開始します。ゴールまたは通信途絶で停止。</div>
+        </div>
+      </div>
+
+      <div>
+        <div id="irTerminal" aria-live="polite"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modals -->
+  <div id="goalModal" class="modal-overlay" style="display:none">
+    <div class="modal">
+      <div style="font-weight:800">🎉 脱出成功！</div>
+      <div style="margin-top:8px">ゴールに到達しました。マップ全体を開示します。</div>
+      <div style="text-align:right"><button id="closeGoal">OK</button></div>
+    </div>
+  </div>
+
+  <div id="collisionModal" class="modal-overlay" style="display:none">
+    <div class="modal">
+      <div style="font-weight:800">通信が途切れました</div>
+      <div id="collisionText" style="margin-top:8px"></div>
+      <div style="text-align:right"><button id="closeCollision">OK</button></div>
+    </div>
+  </div>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  // CONFIG
+  const CONFIG = {
+    W: 100, H: 100,
+    initialLives: 3,
+    livesEnabled: true, // internal; not shown on UI
+    minDistanceBetweenStartGoal: 60,
+    minXDiffBetweenStartGoal: 12, // avoid near-vertical alignment
+    caIter: 4
+  };
+
+  // canvas & drawing
+  const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+  const W = CONFIG.W, H = CONFIG.H;
+  const cell = canvas.width / W;
+
+  // UI elements
+  const upBtn = document.getElementById('upBtn'), downBtn = document.getElementById('downBtn'), leftBtn = document.getElementById('leftBtn'), rightBtn = document.getElementById('rightBtn'), resetBtn = document.getElementById('resetDrone');
+  const irUp = document.getElementById('irUp'), irDown = document.getElementById('irDown'), irLeft = document.getElementById('irLeft'), irRight = document.getElementById('irRight');
+  const irTerminal = document.getElementById('irTerminal');
+  const timerEl = document.getElementById('timer');
+  const goalModal = document.getElementById('goalModal'), closeGoal = document.getElementById('closeGoal');
+  const collisionModal = document.getElementById('collisionModal'), closeCollision = document.getElementById('closeCollision'), collisionText = document.getElementById('collisionText');
+
+  // state
+  let grid = null; // 0 empty, 1 wall
+  let wallTypes = null; // 0 empty, 1..3
+  let start = null, goal = null;
+  let drone = {x:0,y:0};
+  let visited = Array.from({length:H}, ()=>Array(W).fill(false));
+  let moveCount = 0;
+  let lives = CONFIG.livesEnabled ? CONFIG.initialLives : Infinity;
+  let inputEnabled = true;
+  let fullMapRevealed = false;
+
+  // IR
+  const IR_MAX = 1000;
+  let irUsed = 0;
+
+  // timer
+  let timerStarted = false;
+  let timerStartTs = null;
+  let timerInterval = null;
+
+  // handlers
+  upBtn.onclick = () => doAction(() => moveDrone(0,-1));
+  downBtn.onclick = () => doAction(() => moveDrone(0,1));
+  leftBtn.onclick = () => doAction(() => moveDrone(-1,0));
+  rightBtn.onclick = () => doAction(() => moveDrone(1,0));
+  resetBtn.onclick = () => doAction(() => resetDrone());
+
+  irUp.onclick = () => doAction(() => fireIR('up'));
+  irDown.onclick = () => doAction(() => fireIR('down'));
+  irLeft.onclick = () => doAction(() => fireIR('left'));
+  irRight.onclick = () => doAction(() => fireIR('right'));
+
+  document.addEventListener('keydown', (e) => {
+    if (!inputEnabled) return;
+    if (e.repeat) return;
+    const k = e.key, shift = e.shiftKey;
+    if (!shift){
+      if (k==='ArrowUp' || k==='w' || k==='W'){ e.preventDefault(); doAction(()=>moveDrone(0,-1)); }
+      if (k==='ArrowDown' || k==='s' || k==='S'){ e.preventDefault(); doAction(()=>moveDrone(0,1)); }
+      if (k==='ArrowLeft' || k==='a' || k==='A'){ e.preventDefault(); doAction(()=>moveDrone(-1,0)); }
+      if (k==='ArrowRight' || k==='d' || k==='D'){ e.preventDefault(); doAction(()=>moveDrone(1,0)); }
+    } else {
+      if (k==='ArrowUp'){ e.preventDefault(); doAction(()=>fireIR('up')); }
+      if (k==='ArrowDown'){ e.preventDefault(); doAction(()=>fireIR('down')); }
+      if (k==='ArrowLeft'){ e.preventDefault(); doAction(()=>fireIR('left')); }
+      if (k==='ArrowRight'){ e.preventDefault(); doAction(()=>fireIR('right')); }
+    }
+    if (k==='r' || k==='R'){ e.preventDefault(); doAction(()=>resetDrone()); }
+  });
+
+  closeGoal.onclick = () => { goalModal.style.display='none'; inputEnabled = false; };
+  closeCollision.onclick = () => { collisionModal.style.display='none'; if (!isGameOver()) inputEnabled = true; };
+
+  // helper to start timer on first meaningful action
+  function doAction(fn){
+    if (!timerStarted){ startTimer(); timerStarted = true; }
+    fn();
+  }
+
+  // timer functions
+  function startTimer(){
+    timerStartTs = Date.now();
+    updateTimerOnce();
+    timerInterval = setInterval(updateTimerOnce, 1000);
+  }
+  function stopTimer(){
+    if (timerInterval){ clearInterval(timerInterval); timerInterval = null; }
+  }
+  function updateTimerOnce(){
+    if (!timerStartTs) { timerEl.textContent = '経過: 00:00'; return; }
+    const s = Math.floor((Date.now() - timerStartTs)/1000);
+    const mm = String(Math.floor(s/60)).padStart(2,'0');
+    const ss = String(s%60).padStart(2,'0');
+    timerEl.textContent = `経過: ${mm}:${ss}`;
+  }
+
+  // initialization
+  generateAndReset();
+
+  function generateAndReset(){
+    fullMapRevealed = false;
+    grid = null; wallTypes = null; start = null; goal = null;
+    visited = Array.from({length:H}, ()=>Array(W).fill(false));
+    moveCount = 0;
+    lives = CONFIG.livesEnabled ? CONFIG.initialLives : Infinity;
+    inputEnabled = true;
+    irUsed = 0;
+    timerStarted = false; timerStartTs = null; stopTimer(); updateTimerOnce();
+    clearTerminal();
+
+    const res = generateCave();
+    grid = res.grid; wallTypes = res.wallTypes; start = res.start; goal = res.goal;
+    drone.x = start.x; drone.y = start.y;
+    visited[drone.y][drone.x] = true;
+    drawAll();
+  }
+
+  // ---------------- Cave generation (careful naturalness) ----------------
+  function generateCave(){
+    const initProb = 0.50;
+    const caIter = CONFIG.caIter;
+    const minAdj = 1;
+
+    // initial random fill
+    let g = Array.from({length:H}, ()=>Array.from({length:W}, ()=>0));
+    for (let y=1;y<H-1;y++){
+      for (let x=1;x<W-1;x++){
+        g[y][x] = Math.random() < initProb ? 1 : 0;
+      }
+    }
+
+    // choose goal on top edge, avoid edges
+    let goalX = randInt(3, W-4);
+    for (let x=1;x<W-1;x++) g[0][x] = 1;
+    g[0][goalX] = 0;
+
+    // choose start at bottom area, ensure distance and x-diff
+    let sx, sy = H-2;
+    let attempts = 0;
+    do {
+      sx = randInt(2, W-3);
+      attempts++;
+      if (attempts > 1000) break;
+    } while (euclidDist(sx, sy, goalX, 0) < CONFIG.minDistanceBetweenStartGoal || Math.abs(sx - goalX) < CONFIG.minXDiffBetweenStartGoal);
+
+    // enforce borders
+    for (let y=0;y<H;y++){ g[y][0]=1; g[y][W-1]=1; }
+    for (let x=0;x<W;x++){ g[0][x]=1; g[H-1][x]=1; }
+
+    const s = {x:sx,y:sy}, G = {x:goalX,y:0};
+
+    // create protected meandering corridor BEFORE smoothing to bias CA
+    const protectedSet = new Set();
+    createNarrowMeanderingProtectedPath(s, G, protectedSet);
+    for (const p of protectedSet){
+      const [px,py] = p.split(',').map(Number);
+      if (py>=1 && py<=H-2 && px>=1 && px<=W-2) g[py][px] = 0;
+    }
+
+    // CA smoothing but preserve protected corridor
+    for (let i=0;i<caIter;i++) g = caStepPreserve(g, protectedSet);
+    removeIsolatedWalls(g, minAdj);
+
+    // gentle directional noise/erosion to remove thin vertical scars
+    applyDirectionalNoiseErosion(g);
+
+    // connect components with snaky carving using blob openings (avoid 1-tile shafts)
+    connectComponentsWithSnakyCarving(g, s, G);
+
+    // light final smoothing
+    for (let i=0;i<2;i++) g = caStep(g);
+    removeIsolatedWalls(g, minAdj);
+
+    // assign wall types
+    const wt = Array.from({length:H}, ()=>Array(W).fill(0));
+    for (let y=0;y<H;y++){
+      for (let x=0;x<W;x++){
+        if (g[y][x] === 1){
+          const r = Math.random();
+          let chosen = (r < 0.6) ? 1 : (r < 0.9 ? 2 : 3);
+          wt[y][x] = chosen;
+        }
+      }
+    }
+
+    // ensure start & goal empty
+    g[s.y][s.x] = 0; wt[s.y][s.x] = 0;
+    g[G.y][G.x] = 0; wt[G.y][G.x] = 0;
+
+    // ensure path exists (snaky then dijkstra fallback)
+    ensurePathSnaky(g, s, G);
+
+    return {grid:g, wallTypes:wt, start:s, goal:G};
+  }
+
+  // CA that preserves a set of positions as empty
+  function caStepPreserve(grid, protectedSet){
+    const out = Array.from({length:H}, (_,y)=>Array.from({length:W}, (_,x)=>grid[y][x]));
+    for (let y=1;y<H-1;y++){
+      for (let x=1;x<W-1;x++){
+        const key = `${x},${y}`;
+        if (protectedSet && protectedSet.has(key)){ out[y][x] = 0; continue; }
+        let walls = 0;
+        for (let yy=y-1; yy<=y+1; yy++){
+          for (let xx=x-1; xx<=x+1; xx++){
+            if (xx===x && yy===y) continue;
+            if (grid[yy][xx] === 1) walls++;
+          }
+        }
+        out[y][x] = (walls >= 5) ? 1 : (walls <= 2 ? 0 : grid[y][x]);
+      }
+    }
+    return out;
+  }
+
+  function caStep(g){
+    const out = Array.from({length:H}, (_,y)=>Array.from({length:W}, (_,x)=>g[y][x]));
+    for (let y=1;y<H-1;y++){
+      for (let x=1;x<W-1;x++){
+        let walls = 0;
+        for (let yy=y-1; yy<=y+1; yy++){
+          for (let xx=x-1; xx<=x+1; xx++){
+            if (xx===x && yy===y) continue;
+            if (g[yy][xx] === 1) walls++;
+          }
+        }
+        out[y][x] = (walls >= 5) ? 1 : (walls <= 2 ? 0 : g[y][x]);
+      }
+    }
+    return out;
+  }
+
+  function removeIsolatedWalls(g, minAdj){
+    let changed=true, iter=0;
+    while(changed && iter<8){
+      iter++; changed=false;
+      const copy = g.map(r=>r.slice());
+      for (let y=1;y<H-1;y++){
+        for (let x=1;x<W-1;x++){
+          if (copy[y][x]===1){
+            let adj=0;
+            [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx,dy])=>{ if (copy[y+dy][x+dx]===1) adj++; });
+            if (adj <= minAdj){ g[y][x]=0; changed=true; }
+          }
+        }
+      }
+    }
+  }
+
+  // gentle erosion to break long thin shafts
+  function applyDirectionalNoiseErosion(g){
+    for (let y=2;y<H-2;y++){
+      for (let x=2;x<W-2;x++){
+        if (g[y][x]===0 && g[y-1][x]===0 && g[y+1][x]===0){
+          const leftWall = (g[y][x-1]===1 && g[y-1][x-1]===1 && g[y+1][x-1]===1);
+          const rightWall = (g[y][x+1]===1 && g[y-1][x+1]===1 && g[y+1][x+1]===1);
+          if (leftWall && rightWall){
+            if (Math.random() < 0.28){
+              if (Math.random() < 0.5) g[y][x-1]=0; else g[y][x+1]=0;
+            }
+            if (Math.random() < 0.12){
+              g[y + (Math.random()<0.5?1:-1)][x + (Math.random()<0.5?1:-1)] = 0;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------- carving utilities (blob openings to avoid single-tile shafts) ----------------
+  function openCellSafe(g,x,y){
+    if (x>0 && x<W-1 && y>0 && y<H-1) g[y][x]=0;
+  }
+
+  function openBlob(g,x,y,size=1){
+    const radius = (size<=1) ? (Math.random()<0.6 ? 0 : 1) : 1 + Math.floor(Math.random()*2);
+    for (let oy=-radius; oy<=radius; oy++){
+      for (let ox=-radius; ox<=radius; ox++){
+        if (Math.random() < 0.9) openCellSafe(g, x+ox, y+oy);
+      }
+    }
+    if (Math.random() < 0.35){
+      const nx = x + (Math.random()<0.5?1:-1);
+      openCellSafe(g, nx, y);
+    }
+  }
+
+  // Perlin-ish smooth noise (cheap)
+  function smoothNoise2D(x,y,scale=0.07,octaves=3){
+    let v=0, amp=1, freq=scale;
+    for (let o=0;o<octaves;o++){
+      v += amp * Math.sin((x + 127.1*o)*freq) * Math.cos((y + 311.7*o)*freq);
+      amp *= 0.5; freq *= 2;
+    }
+    return v;
+  }
+
+  function countOpenNeighbors(g,x,y){
+    let c=0;
+    for (let oy=-1; oy<=1; oy++){
+      for (let ox=-1; ox<=1; ox++){
+        const nx=x+ox, ny=y+oy;
+        if (nx>=0&&nx<W&&ny>=0&&ny<H && g[ny][nx]===0) c++;
+      }
+    }
+    return c;
+  }
+
+  // snaky carve that prefers lateral deviations and opens blobs
+  function carveSnaky(g, sx, sy, tx, ty){
+    let x=sx, y=sy;
+    openBlob(g,x,y,1);
+    const MAX = W*H;
+    let steps=0;
+    while((x!==tx || y!==ty) && steps++ < MAX){
+      const vx = tx - x, vy = ty - y;
+      const vd = Math.hypot(vx,vy) || 1;
+      const txn = vx/vd, tyn = vy/vd;
+      const nvx = smoothNoise2D(x*0.6,y*0.6,0.06,3);
+      const nvy = smoothNoise2D(x*1.1+100,y*1.1+200,0.06,3);
+      const nd = Math.hypot(nvx,nvy) || 1;
+      const nxn = nvx/nd, nyn = nvy/nd;
+      const wT = 0.78, wN = 0.22;
+      const fx = wT*txn + wN*nxn;
+      const fy = wT*tyn + wN*nyn;
+
+      const choices = [
+        {dx:1,dy:0,score: fx},
+        {dx:-1,dy:0,score:-fx},
+        {dx:0,dy:1,score: fy},
+        {dx:0,dy:-1,score:-fy},
+        {dx:1,dy:1,score:(fx+fy)/1.414},
+        {dx:1,dy:-1,score:(fx-fy)/1.414},
+        {dx:-1,dy:1,score:(-fx+fy)/1.414},
+        {dx:-1,dy:-1,score:(-fx-fy)/1.414}
+      ];
+      for (let i=choices.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [choices[i],choices[j]]=[choices[j],choices[i]]; }
+      choices.sort((a,b)=>b.score - a.score);
+
+      let moved=false;
+      for (let i=0;i<choices.length;i++){
+        const nx = x + choices[i].dx, ny = y + choices[i].dy;
+        if (nx<1||nx>W-2||ny<1||ny>H-2) continue;
+        const neighborOpen = countOpenNeighbors(g,nx,ny);
+        const lateralOpen = (g[ny][nx-1]===0 || g[ny][nx+1]===0);
+        if (neighborOpen <= 5 || Math.random() < 0.22){
+          openBlob(g,nx,ny,(lateralOpen?1:2));
+          if (Math.random() < 0.18){
+            for (let oy=-1;oy<=1;oy++){
+              for (let ox=-1;ox<=1;ox++){
+                if (Math.random() < 0.14) openCellSafe(g, nx+ox, ny+oy);
+              }
+            }
+          }
+          x=nx; y=ny; moved=true; break;
+        }
+      }
+      if (!moved){
+        const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+        const r = dirs[Math.floor(Math.random()*4)];
+        const nx = clamp(x + r[0],1,W-2), ny = clamp(y + r[1],1,H-2);
+        openBlob(g,nx,ny,1);
+        x=nx; y=ny;
+      }
+    }
+    openBlob(g, tx, ty, 1);
+  }
+
+  function createNarrowMeanderingProtectedPath(start, exit, set){
+    let x=start.x, y=start.y;
+    set.add(`${x},${y}`);
+    set.add(`${clamp(x-1,1,W-2)},${y}`);
+    set.add(`${clamp(x+1,1,W-2)},${y}`);
+    let steps=0;
+    while(y>exit.y+1 && steps<10000){
+      set.add(`${x},${y}`);
+      const r=Math.random();
+      if (r<0.45) x += (Math.random()<0.5?-1:1);
+      else if (r<0.85) y--;
+      else { y--; x += (Math.random()<0.5?-1:1); }
+      if (Math.random()<0.08) set.add(`${clamp(x+1,1,W-2)},${y}`);
+      x=clamp(x,1,W-2); y=clamp(y,1,W-2); steps++;
+    }
+    while (x !== exit.x){ set.add(`${x},${y}`); x += Math.sign(exit.x - x); set.add(`${x},${y}`); }
+    while (y > exit.y){ set.add(`${x},${y}`); y--; } set.add(`${exit.x},${exit.y}`);
+  }
+
+  function drunkardCarveBlob(g,x,y,len){
+    let cx=x, cy=y;
+    for (let i=0;i<len;i++){
+      openBlob(g,cx,cy,1);
+      const r=Math.random();
+      if (r<0.45) cx += Math.random()<0.5 ? -1:1;
+      else if (r<0.9) cy += Math.random()<0.5 ? -1:1;
+      else { cx += Math.random()<0.5 ? -1:1; cy += Math.random()<0.5 ? -1:1; }
+      cx = clamp(cx,1,W-2); cy = clamp(cy,1,H-2);
+    }
+  }
+
+  function connectComponentsWithSnakyCarving(g,s,G){
+    function labelEmptyComponents(){
+      const labels = Array.from({length:H}, ()=>Array(W).fill(-1));
+      const comps = []; let lab=0;
+      for (let y=1;y<H-1;y++){
+        for (let x=1;x<W-1;x++){
+          if (g[y][x]===0 && labels[y][x]===-1){
+            const q=[{x,y}]; labels[y][x]=lab; const cells=[];
+            while(q.length){
+              const c=q.shift(); cells.push(c);
+              for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+                const nx=c.x+dx, ny=c.y+dy;
+                if (nx>=1 && nx<W-1 && ny>=1 && ny<H-1 && g[ny][nx]===0 && labels[ny][nx]===-1){
+                  labels[ny][nx]=lab; q.push({x:nx,y:ny});
+                }
+              }
+            }
+            comps.push(cells); lab++;
+          }
+        }
+      }
+      return {labels, comps};
+    }
+
+    let info = labelEmptyComponents();
+    if (info.comps.length <= 1) return;
+    let tries = 0;
+    while(true){
+      info = labelEmptyComponents();
+      if (info.comps.length <= 1) break;
+      tries++; if (tries > 1200) break;
+      const labels = info.labels, comps = info.comps;
+      const mainLabel = labels[s.y][s.x] >= 0 ? labels[s.y][s.x] : 0;
+      let bestIdx=-1, bestD=1e12;
+      for (let i=0;i<comps.length;i++){
+        if (i===mainLabel) continue;
+        const d = minCompDist(comps[mainLabel], comps[i]);
+        if (d < bestD){ bestD=d; bestIdx=i; }
+      }
+      const compA = comps[mainLabel], compB = comps[bestIdx];
+      const sampleA = compA.length>200 ? sampleArray(compA,200) : compA;
+      const sampleB = compB.length>200 ? sampleArray(compB,200) : compB;
+      let bestPair=null, bestPairD=1e12;
+      for (const a of sampleA){
+        for (const b of sampleB){
+          const dx=a.x-b.x, dy=a.y-b.y, d=dx*dx+dy*dy;
+          if (d < bestPairD){ bestPairD=d; bestPair={a,b}; }
+        }
+      }
+      if (bestPair) carveSnaky(g, bestPair.a.x, bestPair.a.y, bestPair.b.x, bestPair.b.y);
+      for (let i=0;i<12;i++){
+        if (Math.random() < 0.14){
+          const px = clamp((bestPair ? bestPair.a.x : s.x) + randInt(-8,8), 1, W-2);
+          const py = clamp((bestPair ? bestPair.a.y : s.y) + randInt(-8,8), 1, H-2);
+          drunkardCarveBlob(g, px, py, randInt(6, Math.max(8, Math.floor((W+H)/40))));
+        }
+      }
+    }
+  }
+
+  function minCompDist(aCells,bCells){
+    let min=1e12;
+    const aS = aCells.length > 200 ? sampleArray(aCells,200) : aCells;
+    const bS = bCells.length > 200 ? sampleArray(bCells,200) : bCells;
+    for (const a of aS) for (const b of bS){
+      const dx=a.x-b.x, dy=a.y-b.y, d=dx*dx+dy*dy;
+      if (d<min) min=d;
+    }
+    return min;
+  }
+  function sampleArray(arr,n){ const out=[]; const step=Math.max(1, Math.floor(arr.length/n)); for (let i=0;i<arr.length;i+=step) out.push(arr[i]); return out; }
+
+  // ---------------- ensure path (snaky then Dijkstra fallback) ----------------
+  function ensurePathSnaky(g,s,G){
+    function reachable(){
+      const vis = Array.from({length:H}, ()=>Array(W).fill(false));
+      const q=[[s.x,s.y]]; vis[s.y][s.x]=true;
+      while(q.length){
+        const [x,y] = q.shift();
+        if (x===G.x && y===G.y) return true;
+        for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+          const nx=x+dx, ny=y+dy;
+          if (nx>=0&&nx<W&&ny>=0&&ny<H && !vis[ny][nx] && g[ny][nx]===0){
+            vis[ny][nx]=true; q.push([nx,ny]);
+          }
+        }
+      }
+      return false;
+    }
+    if (reachable()) return;
+    const MAX_TRIES = 80;
+    for (let t=0;t<MAX_TRIES && !reachable(); t++){
+      const vis = Array.from({length:H}, ()=>Array(W).fill(false));
+      const q=[[s.x,s.y]]; vis[s.y][s.x]=true;
+      while(q.length){
+        const [x,y]=q.shift();
+        for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+          const nx=x+dx, ny=y+dy;
+          if (nx>=0&&nx<W&&ny>=0&&ny<H && !vis[ny][nx] && g[ny][nx]===0){
+            vis[ny][nx]=true; q.push([nx,ny]);
+          }
+        }
+      }
+      let attach=null, bestD=1e12;
+      for (let yy=1; yy<H-1; yy++){
+        for (let xx=1; xx<W-1; xx++){
+          if (vis[yy][xx]){
+            const d=(xx-G.x)*(xx-G.x)+(yy-G.y)*(yy-G.y);
+            if (d < bestD && Math.random() < 0.98){ bestD=d; attach={x:xx,y:yy}; }
+          }
+        }
+      }
+      if (!attach) attach = {x:s.x,y:s.y};
+      carveSnaky(g, attach.x, attach.y, G.x, G.y);
+      for (let oy=-2;oy<=2;oy++) for (let ox=-2;ox<=2;ox++) if (Math.random() < 0.06) openBlob(g, attach.x+ox, attach.y+oy,1);
+    }
+    if (reachable()) return;
+    const path = dijkstraPath(g,s,G);
+    if (path && path.length){
+      for (let i=0;i<path.length;i++){
+        const p = path[i];
+        openBlob(g, p.x, p.y,1);
+        const neighProb = 0.12 + 0.12 * Math.sin(i / path.length * Math.PI);
+        for (let oy=-1;oy<=1;oy++) for (let ox=-1;ox<=1;ox++){
+          if (Math.random() < neighProb) openBlob(g, p.x+ox, p.y+oy,1);
+        }
+        if (Math.random() < 0.12) drunkardCarveBlob(g, clamp(p.x + randInt(-2,2),1,W-2), clamp(p.y + randInt(-2,2),1,H-2), 4 + randInt(0,6));
+      }
+      openBlob(g, G.x, G.y,1); return;
+    }
+    for (let t=0;t<60 && !reachable(); t++){
+      const rx = clamp(s.x + randInt(-10,10),1,W-2), ry = clamp(s.y + randInt(-10,10),1,H-2);
+      carveSnaky(g, rx, ry, G.x, G.y);
+    }
+  }
+
+  function dijkstraPath(g,s,G){
+    const INF = 1e9;
+    const cost = Array.from({length:H}, ()=>Array(W).fill(INF));
+    const prev = Array.from({length:H}, ()=>Array(W).fill(null));
+    const visitedLocal = Array.from({length:H}, ()=>Array(W).fill(false));
+    const pq = [];
+    cost[s.y][s.x] = 0; pq.push({x:s.x,y:s.y,c:0});
+    while(pq.length){
+      pq.sort((a,b)=>a.c-b.c);
+      const cur = pq.shift();
+      const x = cur.x, y = cur.y;
+      if (visitedLocal[y][x]) continue;
+      visitedLocal[y][x] = true;
+      if (x===G.x && y===G.y) break;
+      for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx=x+dx, ny=y+dy;
+        if (nx<0||nx>=W||ny<0||ny>=H) continue;
+        const stepCost = g[ny][nx] === 0 ? 1 : 6;
+        if (cost[ny][nx] > cost[y][x] + stepCost){
+          cost[ny][nx] = cost[y][x] + stepCost;
+          prev[ny][nx] = {x,y};
+          pq.push({x:nx,y:ny,c:cost[ny][nx]});
+        }
+      }
+    }
+    if (prev[G.y][G.x] === null && !(s.x===G.x && s.y===G.y)) return null;
+    const path = []; let cur = {x:G.x,y:G.y}, safety=0;
+    while(!(cur.x===s.x && cur.y===s.y) && safety < W*H*2){
+      path.push(cur); cur = prev[cur.y][cur.x]; if (!cur) break; safety++;
+    }
+    path.push({x:s.x,y:s.y}); path.reverse(); return path;
+  }
+
+  // ---------------- drawing & game logic ----------------
+  function drawAll(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    const fog = true && !fullMapRevealed; // fog is always on unless goal reached
+    ctx.fillStyle = '#000'; ctx.fillRect(0,0,canvas.width,canvas.height);
+
+    const colors = {1:'#0b0b0b',2:'#444444',3:'#888888'};
+    for (let y=0;y<H;y++){
+      for (let x=0;x<W;x++){
+        const px = x*cell, py = y*cell;
+        if (fog && !visited[y][x]) { ctx.fillStyle = '#000'; }
+        else {
+          if (grid[y][x] === 1){ ctx.fillStyle = colors[ wallTypes[y][x] || 1 ]; }
+          else ctx.fillStyle = '#eaeaea';
+        }
+        ctx.fillRect(px, py, cell, cell);
+      }
+    }
+
+    // goal visible only if visited or full reveal
+    if (fullMapRevealed || visited[goal.y][goal.x]){
+      ctx.fillStyle = 'red'; ctx.fillRect(goal.x*cell, goal.y*cell, cell, cell);
+      ctx.fillStyle = 'yellow'; ctx.font = Math.floor(cell*0.6)+'px sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText('G', (goal.x+0.5)*cell, (goal.y+0.5)*cell);
+    }
+
+    // drone
+    const cx = (drone.x+0.5)*cell, cy = (drone.y+0.5)*cell;
+    ctx.beginPath(); ctx.fillStyle = '#0b84ff'; ctx.arc(cx, cy, Math.max(2,cell*0.35), 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle='white'; ctx.font = Math.floor(cell*0.45)+'px sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('D', cx, cy);
+  }
+
+  function moveDrone(dx,dy){
+    if (!inputEnabled) return;
+    const nx = drone.x + dx, ny = drone.y + dy;
+    if (nx < 0 || nx >= W || ny < 0 || ny >= H) return;
+    if (grid[ny][nx] === 1){
+      handleCollision(nx,ny); return;
+    }
+    drone.x = nx; drone.y = ny; visited[ny][nx] = true;
+    moveCount++; drawAll();
+    if (drone.x === goal.x && drone.y === goal.y){ reachedGoal(); }
+  }
+
+  function handleCollision(nx,ny){
+  inputEnabled = false;
+  if (!CONFIG.livesEnabled){
+    collisionText.textContent = 'ドローンが壁に衝突しました（残機管理無効）。';
+    collisionModal.style.display='flex';
+    return;
+  }
+  lives = Math.max(0, lives - 1);
+  if (lives > 0){
+    collisionText.textContent = `ドローンが壁に衝突しました。残機: ${lives}。スタートへ戻します。`;
+    collisionModal.style.display='flex';
+    resetDrone();
+  } else {
+    // ---★ ゲームオーバー処理 ★---
+    collisionText.textContent = 'ドローンが壊れ、通信が途切れました（残機0）。ゲームオーバー。';
+    collisionModal.style.display='flex';
+    inputEnabled = false;
+    stopTimer();
+
+    // 🔹黒カバー解除
+    fullMapRevealed = true;
+    drawAll();
+
+    // 🔹再スタートボタンをOKボタンの下に追加
+    const modalContent = collisionModal.querySelector(".modal-content");
+    let existingRestart = document.getElementById("restartButton");
+    if (!existingRestart) {
+      const restartBtn = document.createElement("button");
+      restartBtn.id = "restartButton";
+      restartBtn.textContent = "再スタート";
+      restartBtn.style.display = "block";
+      restartBtn.style.margin = "10px auto 0";
+      restartBtn.style.padding = "8px 20px";
+      restartBtn.style.fontSize = "16px";
+      restartBtn.style.background = "var(--accent)";
+      restartBtn.style.color = "white";
+      restartBtn.style.border = "none";
+      restartBtn.style.borderRadius = "8px";
+      restartBtn.style.cursor = "pointer";
+      restartBtn.style.boxShadow = "0 0 6px rgba(0,0,0,0.3)";
+      restartBtn.addEventListener("click", ()=>location.reload());
+
+      // OKボタンの直後に挿入
+      const okBtn = modalContent.querySelector("button");
+      if (okBtn && okBtn.parentNode === modalContent) {
+        okBtn.insertAdjacentElement("afterend", restartBtn);
+      } else {
+        modalContent.appendChild(restartBtn);
+      }
+    }
+  }
+  drawAll();
+}
+
+  function resetDrone(){
+    drone.x = start.x; drone.y = start.y; moveCount = 0;
+    visited[start.y][start.x] = true;
+    if (!isGameOver()) inputEnabled = true;
+    drawAll();
+  }
+
+  function isGameOver(){ return CONFIG.livesEnabled && lives <= 0; }
+
+  function reachedGoal(){
+    fullMapRevealed = true;
+    drawAll();
+    inputEnabled = false;
+    stopTimer();
+    goalModal.style.display = 'flex';
+  }
+
+  // ---------------- IR logic ----------------
+  function cellFrac(x,y){ const v = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453; return v - Math.floor(v); }
+
+  function computeIRResult(direction){
+    if (irUsed >= IR_MAX) return {reported:null, confidence:0, trueDist:null, note: 'IR上限'};
+    const deltas = { up:[0,-1], down:[0,1], left:[-1,0], right:[1,0] };
+    const d = deltas[direction];
+    if (!d) return null;
+    let x = drone.x, y = drone.y, steps=0, hit=null;
+    while(true){
+      x += d[0]; y += d[1]; steps++;
+      if (x<0||x>=W||y<0||y>=H) break;
+      if (grid[y][x] === 1){ hit = {x,y, type: wallTypes[y][x] || 1}; break; }
+      if (steps > Math.max(W,H)+10) break;
+    }
+    if (!hit) return {reported:null, confidence:0, trueDist:null};
+    const trueDist = steps;
+    const baseMap = {1:90,2:60,3:30};
+    let base = baseMap[ hit.type ] || 60;
+    const frac = cellFrac(hit.x, hit.y);
+    const offset = Math.round((frac - 0.5) * 8);
+    base = clamp(base + offset, 0, 100);
+    const callSwing = (Math.random()-0.5)*4;
+    let conf = Math.round(clamp(base + callSwing, 0, 100));
+    let outlierProb;
+    if (conf >= 85) outlierProb = 0.01;
+    else if (conf >= 70) outlierProb = 0.03;
+    else if (conf >= 50) outlierProb = 0.08;
+    else if (conf >= 35) outlierProb = 0.16;
+    else outlierProb = 0.28;
+
+    let reported;
+    if (Math.random() < outlierProb){
+      let factor;
+      if (conf >= 70) factor = 0.08 + Math.random()*0.32;
+      else if (conf >= 50) factor = 0.15 + Math.random()*0.55;
+      else factor = 0.3 + Math.random()*0.9;
+      factor = Math.min(factor, 1.8);
+      const sign = Math.random() < 0.6 ? 1 : -1;
+      reported = Math.max(0.1, trueDist * (1 + sign * factor * Math.random()) + (Math.random()-0.5)*0.8);
+      conf = Math.max(1, conf - (6 + Math.round(Math.random()*8)));
+    } else {
+      const uniformNoise = (Math.random()-0.5)*0.98;
+      const micro = (Math.random()-0.5)*0.2;
+      reported = Math.max(0.1, trueDist + uniformNoise + micro);
+      if (Math.round(reported) !== trueDist){
+        reported = trueDist + (Math.random()-0.5)*0.45;
+      }
+    }
+    conf = Math.round(clamp(conf,0,100));
+    return {reported, confidence: conf, trueDist, hitType: hit.type};
+  }
+
+  function fireIR(direction){
+    if (!inputEnabled) return;
+    if (irUsed >= IR_MAX){ appendTerminal(`IR: 使用上限 ${IR_MAX} 回に到達しました。`); return; }
+    irUsed++;
+    const res = computeIRResult(direction);
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString();
+    if (!res || res.reported == null){
+      appendTerminal(`${timeStr}  ${direction.toUpperCase().padEnd(6)}  DIST:-    CONF:0%   (IR:${irUsed}/${IR_MAX})`);
+      return;
+    }
+    const repStr = (Math.round(res.reported*10)/10).toFixed(1);
+    appendTerminal(`${timeStr}  ${direction.toUpperCase().padEnd(6)}  DIST:${repStr.padStart(6)}  CONF:${String(res.confidence).padStart(3)}%   (IR:${irUsed}/${IR_MAX})`);
+  }
+
+  // terminal helpers
+  function appendTerminal(text){
+    irTerminal.textContent += text + '\n';
+    const lines = irTerminal.textContent.split('\n');
+    if (lines.length > 1000) irTerminal.textContent = lines.slice(lines.length - 1000).join('\n');
+    irTerminal.scrollTop = irTerminal.scrollHeight;
+  }
+  function clearTerminal(){ irTerminal.textContent = ''; }
+
+  // ---------------- utilities ----------------
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+  function randInt(a,b){ return Math.floor(a + Math.random()*(b - a + 1)); }
+  function euclidDist(ax,ay,bx,by){ const dx=ax-bx, dy=ay-by; return Math.sqrt(dx*dx+dy*dy); }
+  function sampleArray(arr,n){ const out=[]; const step=Math.max(1, Math.floor(arr.length/n)); for (let i=0;i<arr.length;i+=step) out.push(arr[i]); return out; }
+  function escapeHtml(s){ if (s==null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function clamp01(v){ return Math.max(0, Math.min(1, v)); }
+
+  // small helpers
+  function randIntInRange(a,b){ return Math.floor(Math.random()*(b-a+1))+a; }
+
+  // ---------------- start drawing immediately ----------------
+  drawAll();
+
+}); // DOMContentLoaded end
+</script>
+</body>
+</html>
